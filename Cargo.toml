@@ -7,25 +7,23 @@ description = "SDK for building 3rd-party device gateway sidecars that integrate
 publish = false
 
 [dependencies]
-tokio = { version = "1.53.3", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
-rustls = "0.23.45"
-webpki-roots = "1.0.9"
+rustls = "0.23.46"
+webpki-roots = "1.0.12"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 tracing = "0.1.44"
 chrono = { version = "0.4.45", features = ["serde"] }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
-tokio-util = { version = "0.7.19", features = ["rt"] }
-tokio-stream = "0.1.19"
+tokio-util = { version = "0.7.20", features = ["rt"] }
 futures-util = "0.3.34"
 thiserror = "2.0.21"
-url = "2.5.8"
-bytes = "1.12.1"
-sha2 = "0.11.0"
+url = "2.5.9"
+bytes = "1.12.2"
+sha2 = "0.11.1"
 hex = "0.4.3"
-toml = "1.1.6"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
 base64 = "0.23.1"
 
@@ -38,19 +36,26 @@ tar = "0.4"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 semver = { version = "1.0", features = ["serde"] }
 fs2 = "0.4"
-sigstore = { version = "0.14", default-features = false, features = ["sigstore-trust-root", "cached-client"] }
-# HELD at 0.2 deliberately — x509-cert 0.3.0 is out, but sigstore 0.14 (the
-# latest) still requires ^0.2. Bumping ours alone resolves BOTH into the graph,
-# putting a second X.509 parser in the release-signature verification path for
-# no functional gain (we only need `Certificate::from_der` + extension access,
-# and we hand sigstore raw SPKI/signature bytes, never a shared type). Move
-# this in lockstep with sigstore, not ahead of it.
-x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+# sigstore 0.15 selects its crypto backend by TLS feature and refuses to
+# compile with neither: `rustls-tls` = aws-lc-rs (already linked via rustls and
+# tough), the backend 0.14 hard-wired. Never `native-tls`: it moves signature
+# verification to OpenSSL and links system libssl — and because Cargo features
+# unify, a consumer that turns it on (a plain `sigstore = "0.15"` anywhere in
+# the graph does, through sigstore's defaults) silently moves OUR verifier to
+# OpenSSL too. `cached-client` is off: it only caches the cosign OCI registry
+# client, which we never compile.
+sigstore = { version = "0.15.1", default-features = false, features = ["sigstore-trust-root", "rustls-tls"] }
+# Lockstep with sigstore: 0.15 requires x509-cert ^0.3. A different minor here
+# would resolve a second X.509 parser into the release-signature verification
+# path, and it would compile silently, because we hand sigstore raw
+# SPKI/signature bytes, never a shared type. Move the two together, never this
+# one ahead of sigstore.
+x509-cert = { version = "0.3.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # `test-util` for the paused clock: the manager-link tests exercise deadlines
 # of 30 s to 5 min, which on a paused clock take milliseconds.
-tokio = { version = "1.53.3", features = ["full", "test-util"] }
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tempfile = "3.27.0"

@@ -17,8 +17,13 @@ Bundled third-party components
 | Rust crates  | MIT / Apache-2.0 / BSD-3-Clause / ISC    |
 |              | (see Cargo.lock)                         |
 
-This SDK is pure Rust. No C libraries, no GPL components, and no
-patent-encumbered codecs are bundled or linked.
+The SDK's own code is pure Rust, but a build of it is not: rustls,
+tough and sigstore use aws-lc-rs as their cryptographic backend, and
+its aws-lc-sys crate compiles AWS-LC (the AWS Cryptography team's C
+library, based on BoringSSL and OpenSSL code) from source and links
+it statically. AWS-LC is the only C library bundled; beyond it only
+the platform's own system libraries are linked. No GPL components
+and no patent-encumbered codecs are bundled or linked.
 
 Source code availability
 ------------------------

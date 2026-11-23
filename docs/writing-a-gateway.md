@@ -777,7 +777,19 @@ should:
 
 The SDK uses the same Sigstore Fulcio + Rekor pipeline as the edge —
 sidecars piggyback on the existing trust roots, so vendors don't
-manage signing keys.
+manage signing keys. Those trust roots are fetched through Sigstore's
+TUF repository on every staging, so a gateway needs outbound HTTPS to
+`tuf-repo-cdn.sigstore.dev` as well as to GitHub; without it the upgrade
+fails closed with `upgrade_network_error`, the code a manifest fetch
+failure also reports, and the ack's message names the trust root.
+
+A sidecar needs no `sigstore` dependency of its own; the SDK verifies. If
+you add one anyway, give it `default-features = false` and never the
+`native-tls` feature — a plain `sigstore = "0.15"` turns it on through
+sigstore's defaults. Cargo unifies features across the graph, and sigstore
+0.15 compiles its OpenSSL backend whenever `native-tls` is on anywhere, which
+silently moves the SDK's release verification off aws-lc-rs onto OpenSSL and
+links the system libssl.
 
 ## 9b. Packaging — install bundle + systemd unit
 

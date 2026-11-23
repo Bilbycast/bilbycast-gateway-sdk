@@ -150,29 +150,31 @@ BILBYCAST_ALLOW_INSECURE=1 ./my-gateway --config config.toml
 
 ## Dependencies
 
-Pure Rust, no OpenSSL. Pinned to match the Appear X reference gateway's
-versions:
+No OpenSSL, and no C in the SDK's own code — but not a pure-Rust graph:
+rustls's default crypto provider, tough and sigstore all link aws-lc-rs, whose
+`aws-lc-sys` compiles the AWS-LC C library from source in its build script.
+Pinned to match the Appear X reference gateway's versions:
 
 Minor versions drift as the workspace is swept; `Cargo.toml` is authoritative.
 
 | crate | version |
 |---|---|
-| tokio | 1.53 |
+| tokio | 1.54 |
 | tokio-tungstenite | 0.30 (rustls-tls-webpki-roots) |
 | rustls | 0.23 |
 | webpki-roots | 1.0 |
 | serde / serde_json | 1.0 |
 | chrono | 0.4 |
+| tracing | 0.1 |
+| anyhow | 1.0 |
 | async-trait | 0.1 |
 | tokio-util | 0.7 |
-| tokio-stream | 0.1 |
 | futures-util | 0.3 |
 | thiserror | 2.0 |
 | url | 2.5 |
 | bytes | 1.12 |
 | sha2 | 0.11 |
 | hex | 0.4 |
-| toml | 1.1 |
 | reqwest | 0.13 (`default-features = false`, rustls + stream) |
 | base64 | 0.23 |
 
@@ -185,13 +187,21 @@ Remote-upgrade plumbing (`src/upgrade/`, the mirror of
 | flate2 | 1.1 (`rust_backend` — no zlib C) |
 | semver | 1.0 |
 | fs2 | 0.4 |
-| sigstore | 0.14 (`default-features = false`, sigstore-trust-root + cached-client) |
-| x509-cert | 0.2 |
+| sigstore | 0.15 (`default-features = false`, sigstore-trust-root + rustls-tls) |
+| x509-cert | 0.3 |
 
-`x509-cert` is **held at 0.2 deliberately**, not stale: 0.3 is out, but
-sigstore 0.14 still requires `^0.2`, so bumping ours alone resolves both into
-the graph and puts a second X.509 parser in the release-signature verification
-path. Move it in lockstep with sigstore, never ahead of it.
+`x509-cert` moves **in lockstep with sigstore**, never ahead of it: sigstore
+0.15 requires `^0.3`, and a different minor here would resolve a second X.509
+parser into the release-signature verification path — silently, because the
+SDK hands sigstore raw bytes, never a shared type.
+
+sigstore 0.15 chooses its signature-verification backend by TLS feature:
+`rustls-tls` is aws-lc-rs, already linked through rustls. **Never enable
+`sigstore/native-tls` in a gateway built on the SDK** — and note that a plain
+`sigstore = "0.15"` does, through sigstore's default features. Cargo unifies
+features across the graph, and with `native-tls` on anywhere sigstore compiles
+its OpenSSL backend, moving the SDK's release verification to OpenSSL and
+linking the system libssl.
 
 ## Licensing
 

@@ -4,6 +4,74 @@ All notable changes to `bilbycast-gateway-sdk` are recorded here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`sigstore` 0.14 → 0.15.1 and `x509-cert` 0.2 → 0.3.1, together.** The
+  `x509-cert` hold recorded under 0.8.0 and 0.10.1 is lifted: sigstore 0.15
+  requires `^0.3`, so moving both keeps the graph on a single X.509 stack,
+  now x509-cert 0.3, der 0.8, spki 0.8 and const-oid 0.10. The two still
+  move in lockstep. The TUF client underneath, `tough`, moves 0.22 → 0.24
+  with them.
+- sigstore's features are now `sigstore-trust-root` + `rustls-tls`. 0.15
+  chooses its crypto backend by TLS feature and refuses to compile with
+  neither; `rustls-tls` is aws-lc-rs, the backend 0.14 hard-wired, so
+  signature verification is unchanged. `cached-client` is dropped: it only
+  ever cached the cosign OCI registry client, which the SDK never compiles.
+  **A gateway must never turn on `sigstore/native-tls`** (a plain
+  `sigstore = "0.15"` does, through sigstore's defaults): Cargo unifies
+  features, and sigstore then compiles its OpenSSL backend and moves the
+  SDK's release verification onto it. See `writing-a-gateway.md` §9a.
+- The Fulcio chain check now verifies the leaf's TBSCertificate bytes as
+  received, not a re-encoding of the parsed certificate. x509-cert 0.3
+  rewrites a pre-2050 GeneralizedTime validity as UTCTime when it encodes, so
+  a re-encoding would have refused, closed, a genuine leaf whose CA writes
+  GeneralizedTime. Fulcio writes UTCTime, so no release was at risk; a test
+  with such a leaf now pins it, beside one that chains a real Fulcio release
+  certificate to the real Sigstore intermediate — the P-384 /
+  ecdsa-with-SHA384 path every release takes, which no offline test ran
+  before.
+- `tokio-stream` and `toml` are no longer dependencies. Neither was used
+  (`tokio-stream` not since the web-ui-proxy module was removed in 0.6.0,
+  `toml` never) and neither was re-exported; Cargo 1.100's
+  `unused_dependencies` lint reported both. A gateway that parses TOML
+  declares `toml` itself, as both in-tree consumers already do.
+- Version strings refreshed to the newest patch releases: tokio 1.54.1,
+  rustls 0.23.46, webpki-roots 1.0.12, serde_json 1.0.154, tokio-util 0.7.20,
+  url 2.5.9, bytes 1.12.2 and sha2 0.11.1.
+
+### Fixed
+
+- **A refused upgrade reported the wrong `error_code`.** The code was picked
+  by matching words in the error's outermost context, which for every
+  trust-root, certificate-chain and Rekor failure was the same "Sigstore
+  Fulcio + Rekor verification failed". All of them reported
+  `upgrade_signature_invalid`, `upgrade_rekor_invalid` was never reported,
+  and a gateway with no route to Sigstore's TUF repository was told the
+  release had a bad signature. Each verification step now names the kind of
+  check that failed in the error itself, and the code follows from that: a
+  trust root that cannot be loaded is `upgrade_network_error`; a Rekor entry
+  that is missing, was logged outside the certificate's validity, does not
+  bind the manifest and certificate, or carries a Signed Entry Timestamp no
+  trusted Rekor key verifies is `upgrade_rekor_invalid`; the signer identity
+  is `upgrade_identity_not_allowed`; the bundle, the certificate chain and
+  the manifest signature are `upgrade_signature_invalid`. The ack's message
+  now carries the whole cause, not only the outermost context. Each mapping
+  is pinned offline against the published bilbycast-edge v0.117.0 release
+  and the trust root sigstore 0.15.1 embeds.
+- NOTICE said no C library is linked. AWS-LC is, through aws-lc-rs, the
+  crypto backend of rustls, tough and sigstore; the SDK's own code is the
+  part that is pure Rust.
+
+## [0.10.7] - 2026-11-01
+
+### Changed
+
+- Requires tokio 1.53.3, so no consumer resolves a tokio inside
+  RUSTSEC-2026-0386 through the SDK. No lockfile is committed here, so the
+  manifest floor is the fix.
+
 ## [0.10.6] - 2026-10-23
 
 ### Fixed
