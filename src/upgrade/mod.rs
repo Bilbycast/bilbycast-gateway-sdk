@@ -42,8 +42,9 @@
 //! the gateway must exit (`std::process::exit(0)`) so systemd
 //! respawns into the new binary via the `current/` symlink. The
 //! [`run_boot_watchdog`] entry point should be called from `main`
-//! right after the command line is parsed and before any other init,
-//! so a crash-loop on the new binary auto-rolls-back.
+//! once the command line is parsed and the config is loaded (it takes
+//! the upgrade block), before any other init, so a crash-loop on the
+//! new binary auto-rolls-back.
 //!
 //! Before swapping `current`, [`apply::stage_new_version`] runs the new
 //! binary once with `--help` and installs it only if that exits 0 within
@@ -51,6 +52,11 @@
 //! `--help` with exit 0 and do nothing else first — clap's derive parser
 //! does, provided `Cli::parse()` comes before the config load, the boot
 //! watchdog and the manager link, as in both in-tree gateways.
+//!
+//! A binary that does not answer is not installed (`upgrade_preflight_failed`),
+//! and since that is found only after the download, when the manager has
+//! normally stopped waiting for the ack, it is raised as an `upgrade` event
+//! (severity `minor`) as well.
 //!
 //! A sidecar installs only its own artefact: `stage` refuses a `target_arch`
 //! other than [`detect_arch`]'s (`upgrade_arch_mismatch`) and a `variant`
@@ -389,7 +395,7 @@ impl UpgradeCoordinator {
         // Off the async workers: extraction is blocking file I/O, and the
         // preflight waits up to `apply::PREFLIGHT_TIMEOUT` for the new binary
         // to answer.
-        let install_dir = {
+        let staged = {
             let install_root = cfg.install_root.clone();
             let new_version = version.to_string();
             let binary_name = self.profile.binary_name;
@@ -410,7 +416,10 @@ impl UpgradeCoordinator {
                     format!("staging task did not finish: {e}"),
                 )
             })?
-            .map_err(map_apply_error)?
+        };
+        let install_dir = match staged {
+            Ok(dir) => dir,
+            Err(e) => return Err(self.staging_failed(e, version, channel).await),
         };
 
         let prev_state = state::try_load(&cfg.install_root);
@@ -455,6 +464,37 @@ impl UpgradeCoordinator {
             arch,
             install_dir,
         })
+    }
+
+    /// The [`UpgradeError`] for a failed extract-preflight-swap
+    /// ([`map_apply_error`]), raised as an `upgrade` event as well when the new
+    /// binary did not start (`upgrade_preflight_failed`).
+    ///
+    /// That refusal comes after the download, and the manager waits 10 s for
+    /// the `command_ack`, which a download outlasts on most links: it has
+    /// answered the operator `requested` and only logs an ack that comes
+    /// later. The event is what reaches it — its ingest records the gateway's
+    /// upgrade as `failed` with this code, and a group rollout pauses on it —
+    /// with the loader's words in the message. Severity `minor`, which the
+    /// manager stores as a Warning, as the edge raises it: the gateway is up
+    /// on the version it runs.
+    async fn staging_failed(&self, e: anyhow::Error, to_version: &str, channel: &str) -> UpgradeError {
+        let failed = map_apply_error(e);
+        if failed.code == error_codes::UPGRADE_PREFLIGHT_FAILED {
+            let _ = self
+                .events
+                .send(UpgradeEvent {
+                    severity: "minor",
+                    error_code: failed.code,
+                    from_version: Some(self.current_version.clone()),
+                    to_version: Some(to_version.to_string()),
+                    channel: Some(channel.to_string()),
+                    message: failed.message.clone(),
+                    size_bytes: None,
+                })
+                .await;
+        }
+        failed
     }
 }
 
@@ -578,12 +618,18 @@ mod tests {
         assert!(refused.contains("\"aarch64-linux\""), "{refused}");
     }
 
-    /// Through the coordinator: the refusal comes before anything is fetched,
-    /// so not even `upgrade_started` is raised.
-    #[tokio::test]
-    async fn stage_refuses_another_artefact_before_any_download() {
-        let root = tempfile::tempdir().unwrap();
-        let (events, mut emitted) = tokio::sync::mpsc::channel(8);
+    fn not_starting() -> apply::PreflightRefused {
+        apply::PreflightRefused {
+            binary_name: "bilbycast-test-gateway".into(),
+            version: "0.12.0".into(),
+            reason: "`bilbycast-test-gateway --help` exited with status 1: version \
+                     `GLIBC_2.39' not found"
+                .into(),
+        }
+    }
+
+    fn coordinator(install_root: PathBuf) -> (UpgradeCoordinator, tokio::sync::mpsc::Receiver<UpgradeEvent>) {
+        let (events, emitted) = tokio::sync::mpsc::channel(8);
         let coordinator = UpgradeCoordinator::new(
             UpgradeProfile {
                 repo: "Bilbycast/bilbycast-test-gateway",
@@ -593,12 +639,83 @@ mod tests {
             },
             UpgradeConfig {
                 enabled: true,
-                install_root: root.path().to_path_buf(),
+                install_root,
                 ..UpgradeConfig::default()
             },
             events,
             "0.11.0".into(),
         );
+        (coordinator, emitted)
+    }
+
+    /// A binary that does not start reaches the ack as
+    /// `upgrade_preflight_failed`, in the refusal's words, also when the error
+    /// carries context; the manager's messages and docs key on that code.
+    #[test]
+    fn a_binary_that_does_not_start_is_named_on_the_ack() {
+        for e in [anyhow::Error::from(not_starting()), anyhow::Error::from(not_starting()).context("staging")] {
+            let refused = map_apply_error(e);
+            assert_eq!(refused.code, error_codes::UPGRADE_PREFLIGHT_FAILED, "{refused}");
+            assert!(
+                refused.message.contains("bilbycast-test-gateway 0.12.0 does not start on this host"),
+                "{refused}"
+            );
+            assert!(refused.message.contains("GLIBC_2.39' not found"), "{refused}");
+        }
+    }
+
+    /// A preflight that could not be made is an ordinary staging failure, not
+    /// a release that cannot start.
+    #[test]
+    fn a_preflight_that_cannot_be_made_is_not_named_a_binary_that_does_not_start() {
+        let setup = apply::PreflightFailure::Setup(format!(
+            "could not create /opt/bilbycast/gateway/versions/0.12.0.partial/.preflight-stderr: {}",
+            std::io::Error::from(std::io::ErrorKind::StorageFull)
+        ));
+        let failed = map_apply_error(setup.into_error("bilbycast-test-gateway", "0.12.0"));
+        assert_eq!(failed.code, error_codes::UPGRADE_EXTRACT_FAILED, "{failed}");
+        let refused = apply::PreflightFailure::Refused("exited with status 127".into());
+        assert_eq!(
+            map_apply_error(refused.into_error("bilbycast-test-gateway", "0.12.0")).code,
+            error_codes::UPGRADE_PREFLIGHT_FAILED
+        );
+    }
+
+    /// A binary that does not start is refused after the download, when the
+    /// manager has normally stopped waiting for the ack, so it is raised as an
+    /// event too — exactly one, at a severity both in-tree forwarders map
+    /// (`minor`, stored as a Warning). Any other staging failure stays on the
+    /// ack.
+    #[tokio::test]
+    async fn a_binary_that_does_not_start_is_raised_as_an_event() {
+        let root = tempfile::tempdir().unwrap();
+        let (coordinator, mut emitted) = coordinator(root.path().to_path_buf());
+
+        let refused = coordinator.staging_failed(not_starting().into(), "0.12.0", "stable").await;
+        assert_eq!(refused.code, error_codes::UPGRADE_PREFLIGHT_FAILED);
+        let event = emitted.try_recv().expect("the refusal is raised");
+        assert_eq!(event.severity, "minor");
+        assert_eq!(event.error_code, "upgrade_preflight_failed");
+        assert_eq!(event.from_version.as_deref(), Some("0.11.0"));
+        assert_eq!(event.to_version.as_deref(), Some("0.12.0"));
+        assert_eq!(event.channel.as_deref(), Some("stable"));
+        assert_eq!(event.message, refused.message);
+        assert_eq!(event.size_bytes, None);
+        assert!(emitted.try_recv().is_err(), "one event");
+
+        let other = coordinator
+            .staging_failed(anyhow::anyhow!("tar entry has '..' segment"), "0.12.0", "stable")
+            .await;
+        assert_eq!(other.code, error_codes::UPGRADE_EXTRACT_FAILED);
+        assert!(emitted.try_recv().is_err(), "no event for another staging failure");
+    }
+
+    /// Through the coordinator: the refusal comes before anything is fetched,
+    /// so not even `upgrade_started` is raised.
+    #[tokio::test]
+    async fn stage_refuses_another_artefact_before_any_download() {
+        let root = tempfile::tempdir().unwrap();
+        let (coordinator, mut emitted) = coordinator(root.path().to_path_buf());
         let other_arch = if detect_arch() == "x86_64-linux" { "aarch64-linux" } else { "x86_64-linux" };
         for (arch, variant, code) in [
             (Some(other_arch), None, error_codes::UPGRADE_ARCH_MISMATCH),

@@ -13,10 +13,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `target_arch` or `variant` naming another artefact than the gateway's own
   (its arch and `default`) with `upgrade_arch_mismatch` /
   `upgrade_variant_mismatch`, before anything is fetched; one naming its own
-  changes nothing. Up to 0.11.0 an arch override was installed with a Warning
-  (now gone) and a variant override was matched against the manifest as
-  given, and `upgrade_variant_mismatch` had no producer. The manager no
-  longer sends either.
+  changes nothing. Up to 0.11.0 an arch or variant override was matched
+  against the manifest as given and installed, with no event, and
+  `upgrade_variant_mismatch` had no producer. The manager no longer sends
+  either.
 - **Preflight.** After extracting a release and before `current` moves, the
   new binary is run once as `<binary> --help` (stdin and stdout
   `/dev/null`, stderr to a file in the staging directory, 30 s,
@@ -25,7 +25,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   leaves `current` alone. The message names the failure (the kernel would
   not execute it, an exit status or signal, a hang) and quotes the first 512
   characters of stderr, where the dynamic loader says what it is missing.
-  The boot watchdog cannot catch such a binary: it runs inside it. **Vendor
+  Since that comes after the download, when the manager has normally
+  stopped waiting for the ack (10 s), the refusal is also sent as an
+  `UpgradeEvent` with `severity: "minor"` (stored as a Warning by the
+  manager, whose ingest then marks the gateway's upgrade failed); a
+  forwarder that maps only `critical` and `major` delivers it as Info, so
+  map `minor` too (`writing-a-gateway.md` §9a step 4). A check that could
+  not be made at all (its stderr file not created, the child not waited
+  on) is reported as `upgrade_extract_failed`, not as a binary that does
+  not start. The boot watchdog cannot catch such a binary: it runs inside it. **Vendor
   contract**: a gateway binary must answer `--help` with exit 0 before it
   touches anything — clap's derive does, as long as the command line is
   parsed first; see `writing-a-gateway.md` §9a step 8. `--version` is not

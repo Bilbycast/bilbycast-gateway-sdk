@@ -88,6 +88,35 @@ impl std::fmt::Display for PreflightRefused {
 
 impl std::error::Error for PreflightRefused {}
 
+/// Why a preflight did not pass.
+#[derive(Debug)]
+pub(super) enum PreflightFailure {
+    /// The staged binary was run, or the kernel would not run it: it does not
+    /// start on this host. Why, in words an operator can act on.
+    Refused(String),
+    /// The check itself could not be made — its stderr file could not be
+    /// created, or the child could not be waited on. That says nothing about
+    /// the binary, so it is not reported as one that does not start.
+    Setup(String),
+}
+
+impl PreflightFailure {
+    /// The staging error: a [`PreflightRefused`] for a binary that does not
+    /// start, else an ordinary I/O failure in the error's own words, which
+    /// `upgrade::map_apply_error` reports like any other step's.
+    pub(super) fn into_error(self, binary_name: &str, version: &str) -> anyhow::Error {
+        match self {
+            Self::Refused(reason) => PreflightRefused {
+                binary_name: binary_name.to_string(),
+                version: version.to_string(),
+                reason,
+            }
+            .into(),
+            Self::Setup(why) => anyhow!("the upgrade preflight could not run: {why}"),
+        }
+    }
+}
+
 pub fn stage_new_version(
     install_root: &Path,
     new_version: &str,
@@ -137,19 +166,14 @@ pub fn stage_new_version(
     // kernel or the dynamic loader refuses never reaches it, and systemd gives
     // up on the unit with `current` still pointing at it (bilbycast-edge#216).
     let stderr_capture = partial_dir.join(PREFLIGHT_STDERR);
-    if let Err(reason) = preflight(&binary, binary_name, &stderr_capture, PREFLIGHT_TIMEOUT) {
+    if let Err(failure) = preflight(&binary, binary_name, &stderr_capture, PREFLIGHT_TIMEOUT) {
         if let Err(e) = fs::remove_dir_all(&partial_dir) {
             tracing::warn!(
                 "upgrade preflight: could not remove {}: {e} (the next upgrade that stages removes it)",
                 partial_dir.display()
             );
         }
-        return Err(PreflightRefused {
-            binary_name: binary_name.to_string(),
-            version: new_version.to_string(),
-            reason,
-        }
-        .into());
+        return Err(failure.into_error(binary_name, new_version));
     }
     fs::remove_file(&stderr_capture)
         .with_context(|| format!("removing {}", stderr_capture.display()))?;
@@ -172,8 +196,14 @@ pub fn stage_new_version(
 /// library), and the dynamic loader refusing to run it (exit 127 for a missing
 /// shared library, exit 1 for a missing symbol version such as a newer
 /// `GLIBC_2.x`). Only 0 is accepted (see [`PREFLIGHT_ARGS`]). A binary that
-/// has not exited by `timeout` is killed and refused.
-fn preflight(binary: &Path, name: &str, stderr_path: &Path, timeout: Duration) -> Result<(), String> {
+/// has not exited by `timeout` is killed and refused. The check failing to be
+/// made is [`PreflightFailure::Setup`].
+fn preflight(
+    binary: &Path,
+    name: &str,
+    stderr_path: &Path,
+    timeout: Duration,
+) -> Result<(), PreflightFailure> {
     let command = format!("`{name} {}`", PREFLIGHT_ARGS.join(" "));
     let mut child = spawn_preflight(binary, stderr_path)?;
     let deadline = Instant::now() + timeout;
@@ -183,16 +213,16 @@ fn preflight(binary: &Path, name: &str, stderr_path: &Path, timeout: Duration) -
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
+                return Err(PreflightFailure::Refused(format!(
                     "{command} did not finish within {} s, so it was stopped",
                     timeout.as_secs_f32()
-                ));
+                )));
             }
             Ok(None) => std::thread::sleep(PREFLIGHT_POLL),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("could not wait for {command}: {e}"));
+                return Err(PreflightFailure::Setup(format!("could not wait for {command}: {e}")));
             }
         }
     };
@@ -204,20 +234,21 @@ fn preflight(binary: &Path, name: &str, stderr_path: &Path, timeout: Duration) -
         (None, Some(signal)) => format!("{command} was killed by signal {signal}"),
         (None, None) => format!("{command} failed: {status}"),
     };
-    Err(match stderr_quote(stderr_path) {
+    Err(PreflightFailure::Refused(match stderr_quote(stderr_path) {
         Some(said) => format!("{outcome}: {said}"),
         None => format!("{outcome}, writing nothing to stderr"),
-    })
+    }))
 }
 
 /// Start the preflight, retrying a transient `ETXTBSY`
 /// ([`PREFLIGHT_TXTBSY_RETRIES`]). An error that is the kernel refusing the
 /// file is put in an operator's words.
-fn spawn_preflight(binary: &Path, stderr_path: &Path) -> Result<Child, String> {
+fn spawn_preflight(binary: &Path, stderr_path: &Path) -> Result<Child, PreflightFailure> {
     let mut attempt = 0;
     loop {
-        let stderr = fs::File::create(stderr_path)
-            .map_err(|e| format!("could not create {}: {e}", stderr_path.display()))?;
+        let stderr = fs::File::create(stderr_path).map_err(|e| {
+            PreflightFailure::Setup(format!("could not create {}: {e}", stderr_path.display()))
+        })?;
         match Command::new(binary)
             .args(PREFLIGHT_ARGS)
             .stdin(Stdio::null())
@@ -242,7 +273,9 @@ fn spawn_preflight(binary: &Path, stderr_path: &Path) -> Result<Child, String> {
                 } else {
                     ""
                 };
-                return Err(format!("the kernel would not execute it: {e}{why}"));
+                return Err(PreflightFailure::Refused(format!(
+                    "the kernel would not execute it: {e}{why}"
+                )));
             }
         }
     }
@@ -387,10 +420,18 @@ mod tests {
         path
     }
 
+    /// The refusal, if any; a check that could not be made fails the test.
+    fn refusal(outcome: Result<(), PreflightFailure>) -> Result<(), String> {
+        outcome.map_err(|failure| match failure {
+            PreflightFailure::Refused(reason) => reason,
+            PreflightFailure::Setup(why) => panic!("the check could not be made: {why}"),
+        })
+    }
+
     fn run(body: &[u8]) -> Result<(), String> {
         let dir = tempdir().unwrap();
         let binary = executable(dir.path(), NAME, body);
-        preflight(&binary, NAME, &dir.path().join(PREFLIGHT_STDERR), Duration::from_secs(10))
+        refusal(preflight(&binary, NAME, &dir.path().join(PREFLIGHT_STDERR), Duration::from_secs(10)))
     }
 
     #[test]
@@ -491,31 +532,50 @@ mod tests {
         let dir = tempdir().unwrap();
         let binary = executable(dir.path(), NAME, b"#!/bin/sh\nexec sleep 60\n");
         let started = Instant::now();
-        let refused = preflight(
+        let refused = refusal(preflight(
             &binary,
             NAME,
             &dir.path().join(PREFLIGHT_STDERR),
             Duration::from_millis(300),
-        )
+        ))
         .unwrap_err();
         assert!(refused.contains("did not finish within 0.3 s"), "{refused}");
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
+    /// The check failing to be made says nothing about the binary: no stderr
+    /// file (on a full disk, `ENOSPC`) is not a release that cannot start.
+    #[test]
+    fn a_preflight_that_cannot_be_made_is_not_a_refusal() {
+        let dir = tempdir().unwrap();
+        let binary = executable(dir.path(), NAME, b"#!/bin/sh\nexit 0\n");
+        let stderr_path = dir.path().join("missing").join(PREFLIGHT_STDERR);
+        match preflight(&binary, NAME, &stderr_path, Duration::from_secs(10)) {
+            Err(PreflightFailure::Setup(why)) => {
+                assert!(why.contains("could not create"), "{why}");
+                assert!(why.contains(&format!("os error {ENOENT}")), "{why}");
+            }
+            other => panic!("expected a check that could not be made, got {other:?}"),
+        }
+    }
+
     /// A release tarball holding `body` as the binary, nested one level (the
-    /// directory entry first) the way the release workflows pack it.
-    fn tarball(version: &str, body: &[u8]) -> Vec<u8> {
+    /// directory entry first) the way the release workflows pack it, after
+    /// the directories `extra_dirs`.
+    fn tarball(version: &str, body: &[u8], extra_dirs: &[&str]) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
         ));
         let dir = format!("{NAME}-{version}-x86_64-linux/");
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_size(0);
-        header.set_mode(0o755);
-        header.set_cksum();
-        builder.append_data(&mut header, &dir, std::io::empty()).unwrap();
+        for path in extra_dirs.iter().copied().chain([dir.as_str()]) {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, path, std::io::empty()).unwrap();
+        }
         let mut header = tar::Header::new_gnu();
         header.set_size(body.len() as u64);
         header.set_mode(0o755);
@@ -540,13 +600,31 @@ mod tests {
 
     /// A gateway with 0.1.0 live, being staged 0.2.0 holding `body`.
     fn stage(body: &[u8]) -> (tempfile::TempDir, PathBuf, Result<PathBuf>) {
+        stage_with(body, &[])
+    }
+
+    /// [`stage`], the tarball also holding the directories `extra_dirs`.
+    fn stage_with(body: &[u8], extra_dirs: &[&str]) -> (tempfile::TempDir, PathBuf, Result<PathBuf>) {
         let root = tempdir().unwrap();
         let live = root.path().join("versions").join("0.1.0");
         fs::create_dir_all(&live).unwrap();
         swap_current_symlink(root.path(), &live).unwrap();
-        let staged =
-            stage_new_version(root.path(), "0.2.0", NAME, &tarball("0.2.0", body), &manifest("0.2.0"));
+        let staged = stage_new_version(
+            root.path(),
+            "0.2.0",
+            NAME,
+            &tarball("0.2.0", body, extra_dirs),
+            &manifest("0.2.0"),
+        );
         (root, live, staged)
+    }
+
+    /// What is left under `versions/` after staging.
+    fn versions_left(root: &Path) -> Vec<std::ffi::OsString> {
+        fs::read_dir(root.join("versions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
     }
 
     /// The binary the host cannot start never becomes `current`: the live
@@ -567,11 +645,23 @@ mod tests {
         );
         assert_eq!(fs::read_link(root.path().join("current")).unwrap(), live);
         assert!(!root.path().join("previous").exists(), "nothing was rotated");
-        let left: Vec<_> = fs::read_dir(root.path().join("versions"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("0.1.0")], "the staging dir is gone");
+        assert_eq!(versions_left(root.path()), ["0.1.0"], "the staging dir is gone");
+    }
+
+    /// A preflight that cannot be made (here its stderr file cannot be
+    /// created, the name being taken by a directory) is not installed either,
+    /// but is not called a binary that does not start: it is an ordinary
+    /// staging failure, in the I/O error's own words.
+    #[test]
+    fn a_preflight_that_cannot_be_made_does_not_install_or_blame_the_binary() {
+        let (root, live, staged) = stage_with(b"#!/bin/sh\nexit 0\n", &[PREFLIGHT_STDERR]);
+        let failed = staged.unwrap_err();
+        assert!(failed.downcast_ref::<PreflightRefused>().is_none(), "{failed:#}");
+        let said = failed.to_string();
+        assert!(said.contains("the upgrade preflight could not run: could not create"), "{said}");
+        assert!(said.contains(PREFLIGHT_STDERR), "{said}");
+        assert_eq!(fs::read_link(root.path().join("current")).unwrap(), live);
+        assert_eq!(versions_left(root.path()), ["0.1.0"], "the staging dir is gone");
     }
 
     #[test]

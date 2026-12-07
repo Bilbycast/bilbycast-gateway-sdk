@@ -688,13 +688,17 @@ for the trust model.
 
 4. **Spawn an event-forwarder task** that drains the channel into your
    `Emitter`, so upgrade lifecycle events ride the same WS path as
-   every other vendor event:
+   every other vendor event. Map every severity the SDK raises —
+   `critical` (a rollback), `minor` (a release that does not start on
+   this host, `upgrade_preflight_failed`, which the manager stores as a
+   Warning) and `info` — or the unmapped ones arrive as Info:
    ```rust
    tokio::spawn(async move {
        while let Some(ev) = upgrade_event_rx.recv().await {
            let severity = match ev.severity {
                "critical" => EventSeverity::Critical,
                "major" => EventSeverity::Major,
+               "minor" => EventSeverity::Minor,
                _ => EventSeverity::Info,
            };
            let event = GatewayEvent::new(severity, "upgrade", ev.message)
@@ -713,8 +717,8 @@ for the trust model.
    build — its arch and the `default` variant — so `stage` refuses one
    naming another with `upgrade_arch_mismatch` / `upgrade_variant_mismatch`
    before anything is fetched, and one naming its own changes nothing.
-   SDK 0.11.0 and older installed an arch override with a Warning and took
-   a variant override as given (bilbycast-edge#216).
+   SDK 0.11.0 and older installed an arch or variant override as given,
+   with no event (bilbycast-edge#216).
    See `bilbycast-appear-x-api-gateway::commands::dispatch_upgrade_binary`
    for a copy-paste implementation. **Important**: route the arm even
    when your real handler hasn't initialised yet (e.g. while you're
@@ -754,7 +758,13 @@ for the trust model.
    kernel refusing it (another CPU's binary, a missing program interpreter)
    or the dynamic loader (a missing shared library, too old a glibc, exit
    127 / 1) — which the boot watchdog, running inside that binary, never
-   could. clap's `#[derive(Parser)]` gives you `--help` with exit 0; parse
+   could. The code is on the `command_ack` and, because the manager has
+   normally stopped waiting for the ack by then (10 s; the download alone
+   takes longer on most links), on an `upgrade` event at severity `minor`
+   too, which is what marks the gateway's upgrade failed in the manager. A
+   check that could not be made at all (its stderr file not created, the
+   child not waited on) is not blamed on the binary: it is
+   `upgrade_extract_failed`, like any other staging failure. clap's `#[derive(Parser)]` gives you `--help` with exit 0; parse
    the command line **before** anything that touches the network, the
    install root, the config or the terminal, and do not make the binary
    refuse `--help` or exit non-zero on it. `--version` is not used: a
