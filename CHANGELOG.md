@@ -4,6 +4,36 @@ All notable changes to `bilbycast-gateway-sdk` are recorded here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **A gateway installs only its own build, and runs it once before switching
+  to it** (bilbycast-edge#216). `UpgradeCoordinator::stage` refuses a
+  `target_arch` or `variant` naming another artefact than the gateway's own
+  (its arch and `default`) with `upgrade_arch_mismatch` /
+  `upgrade_variant_mismatch`, before anything is fetched; one naming its own
+  changes nothing. Up to 0.11.0 an arch override was installed with a Warning
+  (now gone) and a variant override was matched against the manifest as
+  given, and `upgrade_variant_mismatch` had no producer. The manager no
+  longer sends either.
+- **Preflight.** After extracting a release and before `current` moves, the
+  new binary is run once as `<binary> --help` (stdin and stdout
+  `/dev/null`, stderr to a file in the staging directory, 30 s,
+  `apply::PREFLIGHT_TIMEOUT`); anything but exit 0 refuses the upgrade with
+  the new code `upgrade_preflight_failed`, removes the staging directory and
+  leaves `current` alone. The message names the failure (the kernel would
+  not execute it, an exit status or signal, a hang) and quotes the first 512
+  characters of stderr, where the dynamic loader says what it is missing.
+  The boot watchdog cannot catch such a binary: it runs inside it. **Vendor
+  contract**: a gateway binary must answer `--help` with exit 0 before it
+  touches anything — clap's derive does, as long as the command line is
+  parsed first; see `writing-a-gateway.md` §9a step 8. `--version` is not
+  used, because a `#[command]` without `version` answers it with exit 2.
+- `apply::stage_new_version` returns an `apply::PreflightRefused` error for a
+  refused binary (downcast it to tell it apart), and staging now runs on a
+  blocking thread instead of an async worker.
+
 ## [0.11.0] - 2026-11-23
 
 ### Changed

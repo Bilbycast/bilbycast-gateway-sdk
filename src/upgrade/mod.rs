@@ -42,8 +42,20 @@
 //! the gateway must exit (`std::process::exit(0)`) so systemd
 //! respawns into the new binary via the `current/` symlink. The
 //! [`run_boot_watchdog`] entry point should be called from `main`
-//! before any other init so a crash-loop on the new binary
-//! auto-rolls-back.
+//! right after the command line is parsed and before any other init,
+//! so a crash-loop on the new binary auto-rolls-back.
+//!
+//! Before swapping `current`, [`apply::stage_new_version`] runs the new
+//! binary once with `--help` and installs it only if that exits 0 within
+//! [`apply::PREFLIGHT_TIMEOUT`]. A gateway's binary must therefore answer
+//! `--help` with exit 0 and do nothing else first — clap's derive parser
+//! does, provided `Cli::parse()` comes before the config load, the boot
+//! watchdog and the manager link, as in both in-tree gateways.
+//!
+//! A sidecar installs only its own artefact: `stage` refuses a `target_arch`
+//! other than [`detect_arch`]'s (`upgrade_arch_mismatch`) and a `variant`
+//! other than `"default"` (`upgrade_variant_mismatch`), before anything is
+//! downloaded.
 
 #![allow(dead_code)]
 
@@ -153,7 +165,12 @@ pub mod error_codes {
     pub const UPGRADE_MANIFEST_INVALID: &str = "upgrade_manifest_invalid";
     pub const UPGRADE_VARIANT_MISMATCH: &str = "upgrade_variant_mismatch";
     pub const UPGRADE_ARCH_MISMATCH: &str = "upgrade_arch_mismatch";
+    pub const UPGRADE_PREFLIGHT_FAILED: &str = "upgrade_preflight_failed";
 }
+
+/// The variant every gateway built on this SDK runs and installs: sidecars
+/// publish one build per arch, which `build-manifest.sh` tags `default`.
+const OWN_VARIANT: &str = "default";
 
 #[derive(Debug, Clone)]
 pub struct UpgradeError {
@@ -239,7 +256,7 @@ impl UpgradeCoordinator {
         version: &str,
         channel: &str,
         target_arch: Option<&str>,
-        variant: Option<&str>,
+        variant_override: Option<&str>,
     ) -> Result<StagedUpgrade, UpgradeError> {
         let mut g = match self.in_flight.try_lock() {
             Ok(g) => g,
@@ -280,10 +297,12 @@ impl UpgradeCoordinator {
         manifest::check_version_window(&target_v, &current_v, &cfg)
             .map_err(|e| UpgradeError::new(error_codes::UPGRADE_VERSION_TOO_OLD, e.to_string()))?;
 
-        let arch = target_arch
-            .map(|s| s.to_string())
-            .unwrap_or_else(detect_arch);
-        let variant = variant.unwrap_or("default").to_string();
+        // The gateway installs only the artefact it runs, before anything is
+        // fetched: an override naming another one is refused, one naming its
+        // own changes nothing.
+        let arch = detect_arch();
+        let variant = OWN_VARIANT.to_string();
+        check_requested_artefact(target_arch, variant_override, &arch, &variant)?;
 
         let release_base = manifest::derive_release_base_url(self.profile.repo, version)
             .map_err(|e| UpgradeError::new(error_codes::UPGRADE_URL_INVALID, e.to_string()))?;
@@ -367,14 +386,32 @@ impl UpgradeCoordinator {
             ));
         }
 
-        let install_dir = apply::stage_new_version(
-            &cfg.install_root,
-            version,
-            self.profile.binary_name,
-            &tarball_bytes,
-            &manifest,
-        )
-        .map_err(|e| UpgradeError::new(error_codes::UPGRADE_EXTRACT_FAILED, e.to_string()))?;
+        // Off the async workers: extraction is blocking file I/O, and the
+        // preflight waits up to `apply::PREFLIGHT_TIMEOUT` for the new binary
+        // to answer.
+        let install_dir = {
+            let install_root = cfg.install_root.clone();
+            let new_version = version.to_string();
+            let binary_name = self.profile.binary_name;
+            let manifest = manifest.clone();
+            tokio::task::spawn_blocking(move || {
+                apply::stage_new_version(
+                    &install_root,
+                    &new_version,
+                    binary_name,
+                    &tarball_bytes,
+                    &manifest,
+                )
+            })
+            .await
+            .map_err(|e| {
+                UpgradeError::new(
+                    error_codes::UPGRADE_EXTRACT_FAILED,
+                    format!("staging task did not finish: {e}"),
+                )
+            })?
+            .map_err(map_apply_error)?
+        };
 
         let prev_state = state::try_load(&cfg.install_root);
         let prev_version = prev_state
@@ -434,6 +471,56 @@ pub fn detect_arch() -> String {
     }
 }
 
+/// Refuse a `target_arch` or `variant` the command names when it is not the
+/// gateway's own (`host_arch` from [`detect_arch`], `host_variant`
+/// [`OWN_VARIANT`]), before anything is downloaded.
+///
+/// A gateway can run only the artefact it was built as: another arch is not a
+/// program its CPU runs. Obeying such an override installed a binary the
+/// kernel or the dynamic loader refuses, and the boot watchdog that would roll
+/// it back runs inside that binary, so the sidecar stayed down until someone
+/// repointed `current` by hand (bilbycast-edge#216). An override naming the
+/// gateway's own arch or variant is accepted: it asks for what the gateway
+/// picks anyway. There is no way to ask for another artefact.
+fn check_requested_artefact(
+    target_arch: Option<&str>,
+    variant: Option<&str>,
+    host_arch: &str,
+    host_variant: &str,
+) -> Result<(), UpgradeError> {
+    if let Some(requested) = target_arch.filter(|requested| *requested != host_arch) {
+        return Err(UpgradeError::new(
+            error_codes::UPGRADE_ARCH_MISMATCH,
+            format!(
+                "the upgrade asked for the {requested:?} build, but this gateway is \
+                 {host_arch:?} and installs only its own build; send the upgrade without \
+                 target_arch — the gateway picks its own artefact"
+            ),
+        ));
+    }
+    if let Some(requested) = variant.filter(|requested| *requested != host_variant) {
+        return Err(UpgradeError::new(
+            error_codes::UPGRADE_VARIANT_MISMATCH,
+            format!(
+                "the upgrade asked for the {requested:?} variant, but this gateway runs the \
+                 {host_variant:?} build and installs only that; send the upgrade without \
+                 variant — the gateway picks its own artefact"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The `error_code` for a failed extract-preflight-swap: a binary the host
+/// cannot start is named by its type ([`apply::PreflightRefused`]), anything
+/// else is `upgrade_extract_failed`, as before.
+fn map_apply_error(e: anyhow::Error) -> UpgradeError {
+    if let Some(refused) = e.downcast_ref::<apply::PreflightRefused>() {
+        return UpgradeError::new(error_codes::UPGRADE_PREFLIGHT_FAILED, refused.to_string());
+    }
+    UpgradeError::new(error_codes::UPGRADE_EXTRACT_FAILED, e.to_string())
+}
+
 /// The `error_code` for a refused bundle, chosen by the [`verify::Check`] the
 /// verifier attached to the failing step, not by the words of the message.
 /// The message is the whole chain (`{e:#}`): the outermost context alone
@@ -456,4 +543,78 @@ fn map_verify_error(e: anyhow::Error) -> UpgradeError {
         Some(Check::Signature) | None => error_codes::UPGRADE_SIGNATURE_INVALID,
     };
     UpgradeError::new(code, format!("{e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No override, or one naming what the gateway runs, is the ordinary
+    /// request; anything else is refused with the code for the field — the
+    /// first producer of `upgrade_variant_mismatch`, declared since the
+    /// upgrader was added.
+    #[test]
+    fn only_the_gateways_own_arch_and_variant_are_accepted() {
+        let ok = |arch, variant| check_requested_artefact(arch, variant, "aarch64-linux", OWN_VARIANT);
+        assert!(ok(None, None).is_ok());
+        assert!(ok(Some("aarch64-linux"), None).is_ok());
+        assert!(ok(None, Some("default")).is_ok());
+        assert!(ok(Some("aarch64-linux"), Some("default")).is_ok());
+
+        let code = |arch, variant| ok(arch, variant).unwrap_err().code;
+        assert_eq!(code(None, Some("full")), error_codes::UPGRADE_VARIANT_MISMATCH);
+        assert_eq!(code(None, Some("distribution")), error_codes::UPGRADE_VARIANT_MISMATCH);
+        assert_eq!(code(None, Some("")), error_codes::UPGRADE_VARIANT_MISMATCH);
+        assert_eq!(code(Some("x86_64-linux"), None), error_codes::UPGRADE_ARCH_MISMATCH);
+        assert_eq!(code(Some("x86_64-linux"), Some("full")), error_codes::UPGRADE_ARCH_MISMATCH);
+        assert_eq!(code(Some(""), None), error_codes::UPGRADE_ARCH_MISMATCH);
+
+        let refused = ok(None, Some("full")).unwrap_err().message;
+        assert!(refused.contains("\"full\""), "{refused}");
+        assert!(refused.contains("\"default\""), "{refused}");
+        assert!(refused.contains("picks its own artefact"), "{refused}");
+        let refused = ok(Some("x86_64-linux"), None).unwrap_err().message;
+        assert!(refused.contains("\"x86_64-linux\""), "{refused}");
+        assert!(refused.contains("\"aarch64-linux\""), "{refused}");
+    }
+
+    /// Through the coordinator: the refusal comes before anything is fetched,
+    /// so not even `upgrade_started` is raised.
+    #[tokio::test]
+    async fn stage_refuses_another_artefact_before_any_download() {
+        let root = tempfile::tempdir().unwrap();
+        let (events, mut emitted) = tokio::sync::mpsc::channel(8);
+        let coordinator = UpgradeCoordinator::new(
+            UpgradeProfile {
+                repo: "Bilbycast/bilbycast-test-gateway",
+                binary_name: "bilbycast-test-gateway",
+                device_type: "test-gateway",
+                allowed_signers: &[],
+            },
+            UpgradeConfig {
+                enabled: true,
+                install_root: root.path().to_path_buf(),
+                ..UpgradeConfig::default()
+            },
+            events,
+            "0.11.0".into(),
+        );
+        let other_arch = if detect_arch() == "x86_64-linux" { "aarch64-linux" } else { "x86_64-linux" };
+        for (arch, variant, code) in [
+            (Some(other_arch), None, error_codes::UPGRADE_ARCH_MISMATCH),
+            (None, Some("full"), error_codes::UPGRADE_VARIANT_MISMATCH),
+        ] {
+            let refused = coordinator
+                .stage("0.12.0", "stable", arch, variant)
+                .await
+                .expect_err("another artefact is refused");
+            assert_eq!(refused.code, code, "{refused}");
+        }
+        assert!(emitted.try_recv().is_err(), "no upgrade_started: nothing was fetched");
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            0,
+            "nothing was written under the install root"
+        );
+    }
 }

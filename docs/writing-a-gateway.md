@@ -647,10 +647,15 @@ for the trust model.
    — its installer's `--upgrade-installer`, then a service restart — before
    manager-driven upgrades work.
 
-2. **Open an event channel** and **run the boot watchdog before any
-   other init**, so a crash-loop on a freshly-staged binary triggers
-   the symlink revert + `exit(1)` on the (`max_boot_attempts` + 1)th
-   boot:
+2. **Open an event channel** and **run the boot watchdog as early as
+   it can run** — once the command line is parsed and the config it reads
+   is loaded, before any other init — so a crash-loop on a freshly-staged
+   binary triggers the symlink revert + `exit(1)` on the
+   (`max_boot_attempts` + 1)th boot. The watchdog is code in the new
+   binary: anything that exits before it (a config the new release
+   refuses, a panic in early init) loops without a rollback, and a binary
+   the dynamic loader refuses never reaches it at all — the preflight below
+   is what stops that one:
    ```rust
    use bilbycast_gateway_sdk::upgrade::{
        run_boot_watchdog, UpgradeCoordinator, UpgradeEvent, WatchdogOutcome,
@@ -703,6 +708,13 @@ for the trust model.
    that calls `coord.stage(version, channel, target_arch, variant)`
    then schedules `std::process::exit(0)` after a short drain so
    systemd respawns into the new binary via the `current/` symlink.
+   Pass the command's `target_arch` / `variant` through as they come (the
+   manager sends neither after v0.93.0): a gateway installs only its own
+   build — its arch and the `default` variant — so `stage` refuses one
+   naming another with `upgrade_arch_mismatch` / `upgrade_variant_mismatch`
+   before anything is fetched, and one naming its own changes nothing.
+   SDK 0.11.0 and older installed an arch override with a Warning and took
+   a variant override as given (bilbycast-edge#216).
    See `bilbycast-appear-x-api-gateway::commands::dispatch_upgrade_binary`
    for a copy-paste implementation. **Important**: route the arm even
    when your real handler hasn't initialised yet (e.g. while you're
@@ -732,7 +744,28 @@ for the trust model.
    The periodic watchdog uses this timestamp + a 60 s freshness
    window to decide whether to promote.
 
-8. **Advertise the `"upgrade"` capability** on every health envelope
+8. **Answer `--help` with exit status 0, first.** Between extracting a
+   release and switching `current` to it, `stage` runs the new binary once
+   as `<binary> --help` — stdin and stdout `/dev/null`, stderr kept, 30 s
+   at most — and refuses the upgrade unless it exits 0
+   (`upgrade_preflight_failed`, the staging directory removed, `current`
+   untouched, the message naming the failure and quoting the first 512
+   characters of stderr). That catches a build this host cannot load — the
+   kernel refusing it (another CPU's binary, a missing program interpreter)
+   or the dynamic loader (a missing shared library, too old a glibc, exit
+   127 / 1) — which the boot watchdog, running inside that binary, never
+   could. clap's `#[derive(Parser)]` gives you `--help` with exit 0; parse
+   the command line **before** anything that touches the network, the
+   install root, the config or the terminal, and do not make the binary
+   refuse `--help` or exit non-zero on it. `--version` is not used: a
+   `#[command]` without `version` (the appear-x gateway's and the
+   template's) answers it with exit 2, and exit 2 is refused, because a
+   shell asked to run a file it cannot execute exits 2 too. The check runs
+   the release being installed, so it is that release, not the running one,
+   that must answer — break the rule in one release and no gateway on an
+   SDK after 0.11.0 can upgrade to it.
+
+9. **Advertise the `"upgrade"` capability** on every health envelope
    so the manager UI lights up the per-node Upgrade button. Advertise
    it unconditionally — the SDK upgrade module is always compiled in,
    mirroring the edge's baseline. When the operator hasn't wired
