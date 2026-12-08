@@ -53,9 +53,11 @@ their polling loop and their [`CommandHandler`](src/dispatch.rs).
   2–4 no gateway carries, so the two intentionally do **not** match. The
   manager holds a node to its device type's driver (`ws_protocol_version`), so
   the manager-side driver of an SDK gateway must return `1`, as the Appear X
-  driver does; otherwise every login raises a Warning `compatibility` event
-  (managers v0.52.2 to v0.93.0 raised it for every gateway). The connection
-  is never refused for a version.
+  driver does; otherwise every login raises a Warning `compatibility` event.
+  Managers v0.52.2 to v0.93.0 raised it for every gateway, as "Node WebSocket
+  protocol version (1) differs from manager (4). Consider upgrading." (`(3)`
+  before v0.73.0); a later manager acknowledges those rows on Appear X
+  gateways at its start. The connection is never refused for a version.
 
 ## Minimum viable gateway
 

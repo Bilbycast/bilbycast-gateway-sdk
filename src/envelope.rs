@@ -31,7 +31,9 @@ use serde_json::{json, Value};
 /// connection for a version, and unknown message types and fields are handled
 /// gracefully on both sides. Managers v0.52.2 to v0.93.0 held every node to
 /// their own `WS_PROTOCOL_VERSION` (3, then 4) and raised that event for every
-/// gateway.
+/// gateway, as "Node WebSocket protocol version (1) differs from manager (4).
+/// Consider upgrading." (`(3)` before v0.73.0); a later manager acknowledges
+/// those rows on Appear X gateways at its start.
 pub const GATEWAY_WS_PROTOCOL_VERSION: u32 = 1;
 
 /// Build a JSON envelope string ready for the wire.
