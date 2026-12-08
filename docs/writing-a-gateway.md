@@ -591,7 +591,7 @@ decision, not a missing feature.
 | `GatewayEvent::critical("port_conflict", "…").with_error_code("…")` | Event builder. |
 | `CommandError::unknown_action("my_action")` | Standard `error_code = unknown_action`. |
 | `CommandError::validation("slot required")` | Standard `error_code = validation_error`. |
-| `GATEWAY_WS_PROTOCOL_VERSION` | `1` — deliberately pinned; manager is at `WS_PROTOCOL_VERSION = 4`, so they intentionally do **not** match. Mismatch is tolerated (manager only warns). |
+| `GATEWAY_WS_PROTOCOL_VERSION` | `1` — deliberately pinned; the manager's `WS_PROTOCOL_VERSION = 4` is the edge's count, so they intentionally do **not** match. The manager holds a node to its driver's `ws_protocol_version()`, so your device type's driver must return `1` (as Appear X's does), or every login raises a Warning `compatibility` event. The connection is never refused for a version. |
 
 ## 9a. Remote upgrade (Sigstore-keyless, parameterised)
 
