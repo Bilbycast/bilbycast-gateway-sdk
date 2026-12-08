@@ -17,11 +17,21 @@
 use chrono::Utc;
 use serde_json::{json, Value};
 
-/// WebSocket protocol version understood by this SDK. Intentionally pinned at 1
-/// even though the manager is currently at `WS_PROTOCOL_VERSION` 4 — the two do
-/// not need to match. The manager logs a warning on a version mismatch but does
-/// not reject the connection, and unknown message types and fields are handled
-/// gracefully on both sides, so the pin is safe.
+/// WebSocket protocol version understood by this SDK, sent in every `auth`.
+/// Intentionally pinned at 1 although the manager's `WS_PROTOCOL_VERSION` is 4:
+/// that constant is the edge's count, and its steps 2–4 added edge surfaces
+/// (the VAAPI resource-budget block, interface binding, the binary
+/// media-upload frame) that no gateway carries.
+///
+/// The manager holds a node to the version its device type's driver declares
+/// (`DeviceDriver::ws_protocol_version`), so the manager-side driver of a
+/// gateway built on this SDK must return 1, as the Appear X driver does. With
+/// the default (the edge's number) the manager raises a Warning
+/// `compatibility` event at every login of the gateway. It never rejects the
+/// connection for a version, and unknown message types and fields are handled
+/// gracefully on both sides. Managers v0.52.2 to v0.93.0 held every node to
+/// their own `WS_PROTOCOL_VERSION` (3, then 4) and raised that event for every
+/// gateway.
 pub const GATEWAY_WS_PROTOCOL_VERSION: u32 = 1;
 
 /// Build a JSON envelope string ready for the wire.
