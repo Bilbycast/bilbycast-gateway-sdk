@@ -41,6 +41,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `apply::stage_new_version` returns an `apply::PreflightRefused` error for a
   refused binary (downcast it to tell it apart), and staging now runs on a
   blocking thread instead of an async worker.
+- **Documentation only: a gateway's protocol version is judged against its
+  manager driver.** No code changed; `GATEWAY_WS_PROTOCOL_VERSION` stays `1`.
+  A manager after v0.93.0 holds each node to the version its device type's
+  driver declares (`DeviceDriver::ws_protocol_version`, the edge's `4` by
+  default) instead of to its own `WS_PROTOCOL_VERSION`, which is the edge's
+  count. The constant's doc comment, the README and `writing-a-gateway.md`
+  now say so: **the manager-side driver of a gateway built on this SDK must
+  return `1`**, as the Appear X driver does, or that manager raises a
+  Warning `compatibility` event at every login of the gateway. Managers
+  v0.43.0 to v0.93.0 raised that event at every gateway login, as "Node
+  WebSocket protocol version (1) differs from manager (4). Consider
+  upgrading." (`(2)` before v0.49.0, `(3)` before v0.73.0); a later manager
+  acknowledges those rows on Appear X gateways at its start. The connection
+  was never refused for a version.
 
 ## [0.11.0] - 2026-11-23
 

@@ -29,11 +29,12 @@ use serde_json::{json, Value};
 /// the default (the edge's number) the manager raises a Warning
 /// `compatibility` event at every login of the gateway. It never rejects the
 /// connection for a version, and unknown message types and fields are handled
-/// gracefully on both sides. Managers v0.52.2 to v0.93.0 held every node to
-/// their own `WS_PROTOCOL_VERSION` (3, then 4) and raised that event for every
-/// gateway, as "Node WebSocket protocol version (1) differs from manager (4).
-/// Consider upgrading." (`(3)` before v0.73.0); a later manager acknowledges
-/// those rows on Appear X gateways at its start.
+/// gracefully on both sides. Managers v0.43.0 to v0.93.0 held every node to
+/// their own `WS_PROTOCOL_VERSION` (2, 3 from v0.49.0, 4 from v0.73.0) and
+/// raised that event for every gateway, as "Node WebSocket protocol version
+/// (1) differs from manager (4). Consider upgrading." (`(2)` before v0.49.0,
+/// `(3)` before v0.73.0); a later manager acknowledges those rows on Appear X
+/// gateways at its start.
 pub const GATEWAY_WS_PROTOCOL_VERSION: u32 = 1;
 
 /// Build a JSON envelope string ready for the wire.
